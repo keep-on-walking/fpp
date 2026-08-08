@@ -235,6 +235,25 @@ void GStreamerOutput::EnsureGStreamerInit() {
         gst_init(nullptr, nullptr);
         gst_initialized = true;
         LogWarn(VB_MEDIAOUT, "GStreamer initialized: %s\n", gst_version_string());
+
+        // Wire the "Hardware Decoding" dashboard setting to something real.
+        // Previously this checkbox had no effect on GStreamerOutput at all --
+        // decodebin always auto-selected the highest-ranked decoder
+        // (typically the V4L2 hardware one) regardless of its value.  When
+        // the setting is off, demote the V4L2 decoder factories' rank to
+        // GST_RANK_NONE so decodebin's autoplugger skips them and falls
+        // through to software decode (avdec_h264 etc.) instead.
+        if (getSettingInt("HardwareDecoding", 1) == 0) {
+            const char* v4l2DecoderFactories[] = { "v4l2h264dec", "v4l2video1h264dec", "v4l2video2h264dec", "v4l2video1dec", "v4l2video2dec" };
+            for (const char* fname : v4l2DecoderFactories) {
+                GstElementFactory* f = gst_element_factory_find(fname);
+                if (f) {
+                    gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE(f), GST_RANK_NONE);
+                    LogWarn(VB_MEDIAOUT, "GStreamer: HardwareDecoding disabled — demoted %s to GST_RANK_NONE\n", fname);
+                    gst_object_unref(f);
+                }
+            }
+        }
     }
 }
 
@@ -717,6 +736,11 @@ int GStreamerOutput::Start(int msTime) {
     // Fresh pipeline — allow Stop()'s teardown to run for this track
     m_teardownComplete = false;
 
+    // Fresh pipeline — decoder hasn't been identified yet for this track;
+    // learned via OnElementAdded() once decodebin picks one.
+    m_usingHardwareVideoDecoder = false;
+    m_videoDecoderIdentified = false;
+
     // Reset MultiSync rate-matching state for the new track
     m_currentRate = 1.0f;
     m_diffsSize = 0;
@@ -1108,6 +1132,7 @@ int GStreamerOutput::Start(int msTime) {
         GstElement* decoder = gst_bin_get_by_name(GST_BIN(m_pipeline), "decoder");
         g_signal_connect(decoder, "pad-added", G_CALLBACK(OnPadAdded), this);
         g_signal_connect(decoder, "no-more-pads", G_CALLBACK(OnNoMorePads), this);
+        g_signal_connect(decoder, "element-added", G_CALLBACK(OnElementAdded), this);
         gst_object_unref(decoder);
 
     } else if (wantHDMI) {
@@ -1512,6 +1537,7 @@ int GStreamerOutput::Start(int msTime) {
         GstElement* decoder = gst_bin_get_by_name(GST_BIN(m_pipeline), "decoder");
         g_signal_connect(decoder, "pad-added", G_CALLBACK(OnPadAdded), this);
         g_signal_connect(decoder, "no-more-pads", G_CALLBACK(OnNoMorePads), this);
+        g_signal_connect(decoder, "element-added", G_CALLBACK(OnElementAdded), this);
         gst_object_unref(decoder);
 
     } else {
@@ -3098,6 +3124,62 @@ void GStreamerOutput::OnPadAdded(GstElement* element, GstPad* pad, gpointer user
     }
 
     gst_caps_unref(caps);
+}
+
+void GStreamerOutput::OnElementAdded(GstBin* bin, GstElement* element, gpointer userData) {
+    GStreamerOutput* self = static_cast<GStreamerOutput*>(userData);
+    if (!self || self->m_videoDecoderIdentified)
+        return;
+
+    GstElementFactory* factory = gst_element_get_factory(element);
+    if (!factory)
+        return;
+
+    const gchar* factoryName = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
+    if (!factoryName)
+        return;
+
+    // Known hardware (V4L2 stateful/stateless) H.264/H.265 decoder factory
+    // names on the Pi.  Match by prefix so this keeps working across
+    // v4l2h264dec / v4l2video1h264dec / v4l2video2h264dec-style naming
+    // without needing an exact list per board revision.
+    if (g_str_has_prefix(factoryName, "v4l2") && g_strrstr(factoryName, "dec") != nullptr) {
+        self->m_usingHardwareVideoDecoder = true;
+        self->m_videoDecoderIdentified = true;
+        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is hardware (%s) — real pause disabled, using tear-down pause\n", factoryName);
+    } else if (g_str_has_prefix(factoryName, "avdec_")) {
+        self->m_usingHardwareVideoDecoder = false;
+        self->m_videoDecoderIdentified = true;
+        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is software (%s) — real pause available\n", factoryName);
+    }
+    // Any other factory name (audio decoders, parsers, etc.) is ignored;
+    // m_videoDecoderIdentified only latches on an actual video decoder match.
+}
+
+bool GStreamerOutput::PauseIfSoftwareDecode() {
+    if (!IsSoftwareDecodeConfirmed() || !m_pipeline)
+        return false;
+
+    GstStateChangeReturn ret = gst_element_set_state(m_pipeline, GST_STATE_PAUSED);
+    if (ret == GST_STATE_CHANGE_FAILURE) {
+        LogErr(VB_MEDIAOUT, "GStreamer: real pause (GST_STATE_PAUSED) failed, caller should fall back\n");
+        return false;
+    }
+    LogDebug(VB_MEDIAOUT, "GStreamer: paused via GST_STATE_PAUSED (software decode confirmed)\n");
+    return true;
+}
+
+bool GStreamerOutput::ResumeIfSoftwareDecode() {
+    if (!IsSoftwareDecodeConfirmed() || !m_pipeline)
+        return false;
+
+    GstStateChangeReturn ret = gst_element_set_state(m_pipeline, GST_STATE_PLAYING);
+    if (ret == GST_STATE_CHANGE_FAILURE) {
+        LogErr(VB_MEDIAOUT, "GStreamer: resume from real pause failed, caller should fall back\n");
+        return false;
+    }
+    LogDebug(VB_MEDIAOUT, "GStreamer: resumed via GST_STATE_PLAYING (software decode confirmed)\n");
+    return true;
 }
 
 void GStreamerOutput::OnNoMorePads(GstElement* element, gpointer userData) {

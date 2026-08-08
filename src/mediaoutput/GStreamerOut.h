@@ -42,6 +42,16 @@ public:
     virtual int IsPlaying(void) override;
     virtual int AdjustSpeed(float masterPos) override;
 
+    // Attempt a real GStreamer pause/resume (GST_STATE_PAUSED / PLAYING),
+    // holding the current frame on screen instead of tearing the pipeline
+    // down.  Returns false (no state change made) when the video decoder in
+    // use is the hardware V4L2 decoder, or when the decoder hasn't been
+    // identified yet -- callers MUST fall back to the existing
+    // Stop()/Close()-based pause in that case.  See m_usingHardwareVideoDecoder.
+    bool PauseIfSoftwareDecode();
+    bool ResumeIfSoftwareDecode();
+    bool IsSoftwareDecodeConfirmed() const { return m_videoDecoderIdentified && !m_usingHardwareVideoDecoder; }
+
     /// Flush-seek to an absolute position in seconds.  Audible/visible glitch,
     /// so this is for repairing a stream that has genuinely left the show
     /// timeline, not for routine correction.  Returns false if the seek failed.
@@ -206,10 +216,24 @@ private:
     // Dynamic pad linking for decodebin (video requires pad-added signal)
     static void OnPadAdded(GstElement* element, GstPad* pad, gpointer userData);
     static void OnNoMorePads(GstElement* element, gpointer userData);
+    // Fired by decodebin for every internal element it creates (including
+    // nested bins); used to learn whether the video decode is landing on
+    // hardware (v4l2h264dec/v4l2video*dec) or software (avdec_h264 etc.)
+    // so PauseIfSoftwareDecode() knows whether real pause is safe to attempt.
+    static void OnElementAdded(GstBin* bin, GstElement* element, gpointer userData);
     GstElement* m_audioChain = nullptr;    // audio sub-bin for pad linking
     GstElement* m_videoChain = nullptr;    // video sub-bin for pad linking
     bool m_audioLinked = false;            // true when audio pad was connected
     bool m_videoLinked = false;            // true when video pad was connected
+
+    // Which decoder element decodebin actually instantiated for the video
+    // stream, learned via decodebin's "element-added" signal (OnElementAdded).
+    // Real GST_STATE_PAUSED pause is only offered when this is confirmed
+    // software (avdec_h264 etc.) -- the V4L2 hardware decoder is known to
+    // wedge when parked in PAUSED (issue #2695), so hardware-decode sessions
+    // keep using the existing tear-down/rebuild pause path unconditionally.
+    bool m_usingHardwareVideoDecoder = false;
+    bool m_videoDecoderIdentified = false;
 
 #ifdef HAS_AES67_GSTREAMER
     // Zero-hop AES67 RTP branches attached to the audio tee (Phase 7.9)

@@ -28,6 +28,7 @@ using namespace std::filesystem;
 #include "../Plugins.h"
 #include "../channeloutput/ChannelOutputSetup.h"
 #include "../common.h"
+#include "../mediaoutput/GStreamerOut.h"
 #include "../log.h"
 #include "../mediadetails.h"
 
@@ -642,9 +643,29 @@ Json::Value PlaylistEntryMedia::GetMqttStatus(void) {
 void PlaylistEntryMedia::Pause() {
     m_pausedStatus = *m_slotStatus;
     m_pausedTime = GetElapsedMS();
+
+#ifdef HAS_GSTREAMER
+    // Try a real freeze-frame pause first: GST_STATE_PAUSED holds the last
+    // decoded frame on screen instead of blanking, but is only attempted
+    // when GStreamerOutput has confirmed the video decode is software
+    // (avdec_h264) — the V4L2 hardware decoder is known to wedge when
+    // parked in PAUSED (issue #2695), so hardware-decode sessions fall
+    // straight through to the tear-down/rebuild path below unchanged.
+    {
+        std::lock_guard<std::mutex> lock(m_mediaOutputLock);
+        GStreamerOutput* gst = dynamic_cast<GStreamerOutput*>(m_mediaOutput);
+        if (gst && gst->PauseIfSoftwareDecode()) {
+            m_realPauseActive = true;
+            Events::Publish("playlist/media/status", "");
+            return;
+        }
+    }
+#endif
+
     // Pausing a media entry tears the output down rather than pausing the
     // pipeline, so companions are stopped and rebuilt the same way; Resume()
     // restarts them at m_pausedTime.
+    m_realPauseActive = false;
     StopExtraMedia();
     CloseMediaOutput();
     Events::Publish("playlist/media/status", "");
@@ -656,6 +677,27 @@ bool PlaylistEntryMedia::IsPaused() {
 }
 void PlaylistEntryMedia::Resume() {
     if (m_pausedTime >= 0) {
+#ifdef HAS_GSTREAMER
+        if (m_realPauseActive) {
+            bool resumed = false;
+            {
+                std::lock_guard<std::mutex> lock(m_mediaOutputLock);
+                GStreamerOutput* gst = dynamic_cast<GStreamerOutput*>(m_mediaOutput);
+                if (gst)
+                    resumed = gst->ResumeIfSoftwareDecode();
+            }
+            m_realPauseActive = false;
+            if (resumed) {
+                m_pausedTime = -1;
+                *m_slotStatus = m_pausedStatus;
+                return;
+            }
+            // ResumeIfSoftwareDecode() failed (e.g. pipeline error while
+            // paused) -- fall through to the normal rebuild path below
+            // rather than leaving playback stuck.
+            LogErr(VB_MEDIAOUT, "Real pause resume failed for %s, rebuilding pipeline instead\n", m_mediaFilename.c_str());
+        }
+#endif
         // Captured before the block below clears m_pausedTime, and used to put
         // the companions back at the same offset as this entry's own media.
         int resumeMS = m_pausedTime;

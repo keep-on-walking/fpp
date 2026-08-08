@@ -1,0 +1,252 @@
+diff --git a/src/mediaoutput/GStreamerOut.cpp b/src/mediaoutput/GStreamerOut.cpp
+index c5fc561..1116e99 100644
+--- a/src/mediaoutput/GStreamerOut.cpp
++++ b/src/mediaoutput/GStreamerOut.cpp
+@@ -235,6 +235,25 @@ void GStreamerOutput::EnsureGStreamerInit() {
+         gst_init(nullptr, nullptr);
+         gst_initialized = true;
+         LogWarn(VB_MEDIAOUT, "GStreamer initialized: %s\n", gst_version_string());
++
++        // Wire the "Hardware Decoding" dashboard setting to something real.
++        // Previously this checkbox had no effect on GStreamerOutput at all --
++        // decodebin always auto-selected the highest-ranked decoder
++        // (typically the V4L2 hardware one) regardless of its value.  When
++        // the setting is off, demote the V4L2 decoder factories' rank to
++        // GST_RANK_NONE so decodebin's autoplugger skips them and falls
++        // through to software decode (avdec_h264 etc.) instead.
++        if (getSettingInt("HardwareDecoding", 1) == 0) {
++            const char* v4l2DecoderFactories[] = { "v4l2h264dec", "v4l2video1h264dec", "v4l2video2h264dec", "v4l2video1dec", "v4l2video2dec" };
++            for (const char* fname : v4l2DecoderFactories) {
++                GstElementFactory* f = gst_element_factory_find(fname);
++                if (f) {
++                    gst_plugin_feature_set_rank(GST_PLUGIN_FEATURE(f), GST_RANK_NONE);
++                    LogWarn(VB_MEDIAOUT, "GStreamer: HardwareDecoding disabled — demoted %s to GST_RANK_NONE\n", fname);
++                    gst_object_unref(f);
++                }
++            }
++        }
+     }
+ }
+ 
+@@ -717,6 +736,11 @@ int GStreamerOutput::Start(int msTime) {
+     // Fresh pipeline — allow Stop()'s teardown to run for this track
+     m_teardownComplete = false;
+ 
++    // Fresh pipeline — decoder hasn't been identified yet for this track;
++    // learned via OnElementAdded() once decodebin picks one.
++    m_usingHardwareVideoDecoder = false;
++    m_videoDecoderIdentified = false;
++
+     // Reset MultiSync rate-matching state for the new track
+     m_currentRate = 1.0f;
+     m_diffsSize = 0;
+@@ -1108,6 +1132,7 @@ int GStreamerOutput::Start(int msTime) {
+         GstElement* decoder = gst_bin_get_by_name(GST_BIN(m_pipeline), "decoder");
+         g_signal_connect(decoder, "pad-added", G_CALLBACK(OnPadAdded), this);
+         g_signal_connect(decoder, "no-more-pads", G_CALLBACK(OnNoMorePads), this);
++        g_signal_connect(decoder, "element-added", G_CALLBACK(OnElementAdded), this);
+         gst_object_unref(decoder);
+ 
+     } else if (wantHDMI) {
+@@ -1512,6 +1537,7 @@ int GStreamerOutput::Start(int msTime) {
+         GstElement* decoder = gst_bin_get_by_name(GST_BIN(m_pipeline), "decoder");
+         g_signal_connect(decoder, "pad-added", G_CALLBACK(OnPadAdded), this);
+         g_signal_connect(decoder, "no-more-pads", G_CALLBACK(OnNoMorePads), this);
++        g_signal_connect(decoder, "element-added", G_CALLBACK(OnElementAdded), this);
+         gst_object_unref(decoder);
+ 
+     } else {
+@@ -3100,6 +3126,62 @@ void GStreamerOutput::OnPadAdded(GstElement* element, GstPad* pad, gpointer user
+     gst_caps_unref(caps);
+ }
+ 
++void GStreamerOutput::OnElementAdded(GstBin* bin, GstElement* element, gpointer userData) {
++    GStreamerOutput* self = static_cast<GStreamerOutput*>(userData);
++    if (!self || self->m_videoDecoderIdentified)
++        return;
++
++    GstElementFactory* factory = gst_element_get_factory(element);
++    if (!factory)
++        return;
++
++    const gchar* factoryName = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
++    if (!factoryName)
++        return;
++
++    // Known hardware (V4L2 stateful/stateless) H.264/H.265 decoder factory
++    // names on the Pi.  Match by prefix so this keeps working across
++    // v4l2h264dec / v4l2video1h264dec / v4l2video2h264dec-style naming
++    // without needing an exact list per board revision.
++    if (g_str_has_prefix(factoryName, "v4l2") && g_strrstr(factoryName, "dec") != nullptr) {
++        self->m_usingHardwareVideoDecoder = true;
++        self->m_videoDecoderIdentified = true;
++        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is hardware (%s) — real pause disabled, using tear-down pause\n", factoryName);
++    } else if (g_str_has_prefix(factoryName, "avdec_")) {
++        self->m_usingHardwareVideoDecoder = false;
++        self->m_videoDecoderIdentified = true;
++        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is software (%s) — real pause available\n", factoryName);
++    }
++    // Any other factory name (audio decoders, parsers, etc.) is ignored;
++    // m_videoDecoderIdentified only latches on an actual video decoder match.
++}
++
++bool GStreamerOutput::PauseIfSoftwareDecode() {
++    if (!IsSoftwareDecodeConfirmed() || !m_pipeline)
++        return false;
++
++    GstStateChangeReturn ret = gst_element_set_state(m_pipeline, GST_STATE_PAUSED);
++    if (ret == GST_STATE_CHANGE_FAILURE) {
++        LogErr(VB_MEDIAOUT, "GStreamer: real pause (GST_STATE_PAUSED) failed, caller should fall back\n");
++        return false;
++    }
++    LogDebug(VB_MEDIAOUT, "GStreamer: paused via GST_STATE_PAUSED (software decode confirmed)\n");
++    return true;
++}
++
++bool GStreamerOutput::ResumeIfSoftwareDecode() {
++    if (!IsSoftwareDecodeConfirmed() || !m_pipeline)
++        return false;
++
++    GstStateChangeReturn ret = gst_element_set_state(m_pipeline, GST_STATE_PLAYING);
++    if (ret == GST_STATE_CHANGE_FAILURE) {
++        LogErr(VB_MEDIAOUT, "GStreamer: resume from real pause failed, caller should fall back\n");
++        return false;
++    }
++    LogDebug(VB_MEDIAOUT, "GStreamer: resumed via GST_STATE_PLAYING (software decode confirmed)\n");
++    return true;
++}
++
+ void GStreamerOutput::OnNoMorePads(GstElement* element, gpointer userData) {
+     GStreamerOutput* self = static_cast<GStreamerOutput*>(userData);
+     if (!self)
+diff --git a/src/mediaoutput/GStreamerOut.h b/src/mediaoutput/GStreamerOut.h
+index 4d347d0..15763e9 100644
+--- a/src/mediaoutput/GStreamerOut.h
++++ b/src/mediaoutput/GStreamerOut.h
+@@ -42,6 +42,16 @@ public:
+     virtual int IsPlaying(void) override;
+     virtual int AdjustSpeed(float masterPos) override;
+ 
++    // Attempt a real GStreamer pause/resume (GST_STATE_PAUSED / PLAYING),
++    // holding the current frame on screen instead of tearing the pipeline
++    // down.  Returns false (no state change made) when the video decoder in
++    // use is the hardware V4L2 decoder, or when the decoder hasn't been
++    // identified yet -- callers MUST fall back to the existing
++    // Stop()/Close()-based pause in that case.  See m_usingHardwareVideoDecoder.
++    bool PauseIfSoftwareDecode();
++    bool ResumeIfSoftwareDecode();
++    bool IsSoftwareDecodeConfirmed() const { return m_videoDecoderIdentified && !m_usingHardwareVideoDecoder; }
++
+     /// Flush-seek to an absolute position in seconds.  Audible/visible glitch,
+     /// so this is for repairing a stream that has genuinely left the show
+     /// timeline, not for routine correction.  Returns false if the seek failed.
+@@ -206,11 +216,25 @@ private:
+     // Dynamic pad linking for decodebin (video requires pad-added signal)
+     static void OnPadAdded(GstElement* element, GstPad* pad, gpointer userData);
+     static void OnNoMorePads(GstElement* element, gpointer userData);
++    // Fired by decodebin for every internal element it creates (including
++    // nested bins); used to learn whether the video decode is landing on
++    // hardware (v4l2h264dec/v4l2video*dec) or software (avdec_h264 etc.)
++    // so PauseIfSoftwareDecode() knows whether real pause is safe to attempt.
++    static void OnElementAdded(GstBin* bin, GstElement* element, gpointer userData);
+     GstElement* m_audioChain = nullptr;    // audio sub-bin for pad linking
+     GstElement* m_videoChain = nullptr;    // video sub-bin for pad linking
+     bool m_audioLinked = false;            // true when audio pad was connected
+     bool m_videoLinked = false;            // true when video pad was connected
+ 
++    // Which decoder element decodebin actually instantiated for the video
++    // stream, learned via decodebin's "element-added" signal (OnElementAdded).
++    // Real GST_STATE_PAUSED pause is only offered when this is confirmed
++    // software (avdec_h264 etc.) -- the V4L2 hardware decoder is known to
++    // wedge when parked in PAUSED (issue #2695), so hardware-decode sessions
++    // keep using the existing tear-down/rebuild pause path unconditionally.
++    bool m_usingHardwareVideoDecoder = false;
++    bool m_videoDecoderIdentified = false;
++
+ #ifdef HAS_AES67_GSTREAMER
+     // Zero-hop AES67 RTP branches attached to the audio tee (Phase 7.9)
+     std::vector<AES67Manager::InlineRTPBranch> m_aes67Branches;
+diff --git a/src/playlist/PlaylistEntryMedia.cpp b/src/playlist/PlaylistEntryMedia.cpp
+index 58cfbf6..265b089 100644
+--- a/src/playlist/PlaylistEntryMedia.cpp
++++ b/src/playlist/PlaylistEntryMedia.cpp
+@@ -28,6 +28,7 @@ using namespace std::filesystem;
+ #include "../Plugins.h"
+ #include "../channeloutput/ChannelOutputSetup.h"
+ #include "../common.h"
++#include "../mediaoutput/GStreamerOut.h"
+ #include "../log.h"
+ #include "../mediadetails.h"
+ 
+@@ -642,9 +643,29 @@ Json::Value PlaylistEntryMedia::GetMqttStatus(void) {
+ void PlaylistEntryMedia::Pause() {
+     m_pausedStatus = *m_slotStatus;
+     m_pausedTime = GetElapsedMS();
++
++#ifdef HAS_GSTREAMER
++    // Try a real freeze-frame pause first: GST_STATE_PAUSED holds the last
++    // decoded frame on screen instead of blanking, but is only attempted
++    // when GStreamerOutput has confirmed the video decode is software
++    // (avdec_h264) — the V4L2 hardware decoder is known to wedge when
++    // parked in PAUSED (issue #2695), so hardware-decode sessions fall
++    // straight through to the tear-down/rebuild path below unchanged.
++    {
++        std::lock_guard<std::mutex> lock(m_mediaOutputLock);
++        GStreamerOutput* gst = dynamic_cast<GStreamerOutput*>(m_mediaOutput);
++        if (gst && gst->PauseIfSoftwareDecode()) {
++            m_realPauseActive = true;
++            Events::Publish("playlist/media/status", "");
++            return;
++        }
++    }
++#endif
++
+     // Pausing a media entry tears the output down rather than pausing the
+     // pipeline, so companions are stopped and rebuilt the same way; Resume()
+     // restarts them at m_pausedTime.
++    m_realPauseActive = false;
+     StopExtraMedia();
+     CloseMediaOutput();
+     Events::Publish("playlist/media/status", "");
+@@ -656,6 +677,27 @@ bool PlaylistEntryMedia::IsPaused() {
+ }
+ void PlaylistEntryMedia::Resume() {
+     if (m_pausedTime >= 0) {
++#ifdef HAS_GSTREAMER
++        if (m_realPauseActive) {
++            bool resumed = false;
++            {
++                std::lock_guard<std::mutex> lock(m_mediaOutputLock);
++                GStreamerOutput* gst = dynamic_cast<GStreamerOutput*>(m_mediaOutput);
++                if (gst)
++                    resumed = gst->ResumeIfSoftwareDecode();
++            }
++            m_realPauseActive = false;
++            if (resumed) {
++                m_pausedTime = -1;
++                *m_slotStatus = m_pausedStatus;
++                return;
++            }
++            // ResumeIfSoftwareDecode() failed (e.g. pipeline error while
++            // paused) -- fall through to the normal rebuild path below
++            // rather than leaving playback stuck.
++            LogErr(VB_MEDIAOUT, "Real pause resume failed for %s, rebuilding pipeline instead\n", m_mediaFilename.c_str());
++        }
++#endif
+         // Captured before the block below clears m_pausedTime, and used to put
+         // the companions back at the same offset as this entry's own media.
+         int resumeMS = m_pausedTime;
+diff --git a/src/playlist/PlaylistEntryMedia.h b/src/playlist/PlaylistEntryMedia.h
+index 3e715de..ae0e2e2 100644
+--- a/src/playlist/PlaylistEntryMedia.h
++++ b/src/playlist/PlaylistEntryMedia.h
+@@ -96,5 +96,9 @@ private:
+     std::vector<std::string> m_files;
+ 
+     int m_pausedTime;
++    // True when Pause() achieved a real GST_STATE_PAUSED freeze-frame
++    // (software decode confirmed) rather than the tear-down/rebuild path.
++    // Resume() checks this to decide which path to reverse.
++    bool m_realPauseActive = false;
+     MediaOutputStatus m_pausedStatus;
+ };

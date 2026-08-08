@@ -96,5 +96,9 @@ private:
     std::vector<std::string> m_files;
 
     int m_pausedTime;
+    // True when Pause() achieved a real GST_STATE_PAUSED freeze-frame
+    // (software decode confirmed) rather than the tear-down/rebuild path.
+    // Resume() checks this to decide which path to reverse.
+    bool m_realPauseActive = false;
     MediaOutputStatus m_pausedStatus;
 };
