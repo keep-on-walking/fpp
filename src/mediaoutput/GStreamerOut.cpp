@@ -3146,11 +3146,11 @@ void GStreamerOutput::OnElementAdded(GstBin* bin, GstElement* element, gpointer 
     if (g_str_has_prefix(factoryName, "v4l2") && g_strrstr(factoryName, "dec") != nullptr) {
         self->m_usingHardwareVideoDecoder = true;
         self->m_videoDecoderIdentified = true;
-        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is hardware (%s) — real pause disabled, using tear-down pause\n", factoryName);
+        LogWarn(VB_MEDIAOUT, "GStreamer: video decoder is hardware (%s) — real pause disabled, using tear-down pause\n", factoryName);
     } else if (g_str_has_prefix(factoryName, "avdec_")) {
         self->m_usingHardwareVideoDecoder = false;
         self->m_videoDecoderIdentified = true;
-        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is software (%s) — real pause available\n", factoryName);
+        LogWarn(VB_MEDIAOUT, "GStreamer: video decoder is software (%s) — real pause available\n", factoryName);
     }
     // Any other factory name (audio decoders, parsers, etc.) is ignored;
     // m_videoDecoderIdentified only latches on an actual video decoder match.
@@ -3165,7 +3165,7 @@ bool GStreamerOutput::PauseIfSoftwareDecode() {
         LogErr(VB_MEDIAOUT, "GStreamer: real pause (GST_STATE_PAUSED) failed, caller should fall back\n");
         return false;
     }
-    LogDebug(VB_MEDIAOUT, "GStreamer: paused via GST_STATE_PAUSED (software decode confirmed)\n");
+    LogWarn(VB_MEDIAOUT, "GStreamer: paused via GST_STATE_PAUSED (software decode confirmed)\n");
     return true;
 }
 
@@ -3178,7 +3178,7 @@ bool GStreamerOutput::ResumeIfSoftwareDecode() {
         LogErr(VB_MEDIAOUT, "GStreamer: resume from real pause failed, caller should fall back\n");
         return false;
     }
-    LogDebug(VB_MEDIAOUT, "GStreamer: resumed via GST_STATE_PLAYING (software decode confirmed)\n");
+    LogWarn(VB_MEDIAOUT, "GStreamer: resumed via GST_STATE_PLAYING (software decode confirmed)\n");
     return true;
 }
 

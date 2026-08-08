@@ -654,11 +654,14 @@ void PlaylistEntryMedia::Pause() {
     {
         std::lock_guard<std::mutex> lock(m_mediaOutputLock);
         GStreamerOutput* gst = dynamic_cast<GStreamerOutput*>(m_mediaOutput);
+        LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Pause: m_mediaOutput=%p, dynamic_cast to GStreamerOutput=%p\n", (void*)m_mediaOutput, (void*)gst);
         if (gst && gst->PauseIfSoftwareDecode()) {
+            LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Pause: real pause path taken\n");
             m_realPauseActive = true;
             Events::Publish("playlist/media/status", "");
             return;
         }
+        LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Pause: real pause NOT taken, falling back to tear-down\n");
     }
 #endif
 
@@ -679,6 +682,7 @@ void PlaylistEntryMedia::Resume() {
     if (m_pausedTime >= 0) {
 #ifdef HAS_GSTREAMER
         if (m_realPauseActive) {
+            LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Resume: m_realPauseActive true, attempting real resume\n");
             bool resumed = false;
             {
                 std::lock_guard<std::mutex> lock(m_mediaOutputLock);
@@ -688,6 +692,7 @@ void PlaylistEntryMedia::Resume() {
             }
             m_realPauseActive = false;
             if (resumed) {
+                LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Resume: real resume succeeded\n");
                 m_pausedTime = -1;
                 *m_slotStatus = m_pausedStatus;
                 return;

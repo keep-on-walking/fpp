@@ -1,0 +1,71 @@
+diff --git a/src/mediaoutput/GStreamerOut.cpp b/src/mediaoutput/GStreamerOut.cpp
+index 1116e99..63aad6a 100644
+--- a/src/mediaoutput/GStreamerOut.cpp
++++ b/src/mediaoutput/GStreamerOut.cpp
+@@ -3146,11 +3146,11 @@ void GStreamerOutput::OnElementAdded(GstBin* bin, GstElement* element, gpointer
+     if (g_str_has_prefix(factoryName, "v4l2") && g_strrstr(factoryName, "dec") != nullptr) {
+         self->m_usingHardwareVideoDecoder = true;
+         self->m_videoDecoderIdentified = true;
+-        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is hardware (%s) — real pause disabled, using tear-down pause\n", factoryName);
++        LogWarn(VB_MEDIAOUT, "GStreamer: video decoder is hardware (%s) — real pause disabled, using tear-down pause\n", factoryName);
+     } else if (g_str_has_prefix(factoryName, "avdec_")) {
+         self->m_usingHardwareVideoDecoder = false;
+         self->m_videoDecoderIdentified = true;
+-        LogDebug(VB_MEDIAOUT, "GStreamer: video decoder is software (%s) — real pause available\n", factoryName);
++        LogWarn(VB_MEDIAOUT, "GStreamer: video decoder is software (%s) — real pause available\n", factoryName);
+     }
+     // Any other factory name (audio decoders, parsers, etc.) is ignored;
+     // m_videoDecoderIdentified only latches on an actual video decoder match.
+@@ -3165,7 +3165,7 @@ bool GStreamerOutput::PauseIfSoftwareDecode() {
+         LogErr(VB_MEDIAOUT, "GStreamer: real pause (GST_STATE_PAUSED) failed, caller should fall back\n");
+         return false;
+     }
+-    LogDebug(VB_MEDIAOUT, "GStreamer: paused via GST_STATE_PAUSED (software decode confirmed)\n");
++    LogWarn(VB_MEDIAOUT, "GStreamer: paused via GST_STATE_PAUSED (software decode confirmed)\n");
+     return true;
+ }
+ 
+@@ -3178,7 +3178,7 @@ bool GStreamerOutput::ResumeIfSoftwareDecode() {
+         LogErr(VB_MEDIAOUT, "GStreamer: resume from real pause failed, caller should fall back\n");
+         return false;
+     }
+-    LogDebug(VB_MEDIAOUT, "GStreamer: resumed via GST_STATE_PLAYING (software decode confirmed)\n");
++    LogWarn(VB_MEDIAOUT, "GStreamer: resumed via GST_STATE_PLAYING (software decode confirmed)\n");
+     return true;
+ }
+ 
+diff --git a/src/playlist/PlaylistEntryMedia.cpp b/src/playlist/PlaylistEntryMedia.cpp
+index 265b089..3f1d5db 100644
+--- a/src/playlist/PlaylistEntryMedia.cpp
++++ b/src/playlist/PlaylistEntryMedia.cpp
+@@ -654,11 +654,14 @@ void PlaylistEntryMedia::Pause() {
+     {
+         std::lock_guard<std::mutex> lock(m_mediaOutputLock);
+         GStreamerOutput* gst = dynamic_cast<GStreamerOutput*>(m_mediaOutput);
++        LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Pause: m_mediaOutput=%p, dynamic_cast to GStreamerOutput=%p\n", (void*)m_mediaOutput, (void*)gst);
+         if (gst && gst->PauseIfSoftwareDecode()) {
++            LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Pause: real pause path taken\n");
+             m_realPauseActive = true;
+             Events::Publish("playlist/media/status", "");
+             return;
+         }
++        LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Pause: real pause NOT taken, falling back to tear-down\n");
+     }
+ #endif
+ 
+@@ -679,6 +682,7 @@ void PlaylistEntryMedia::Resume() {
+     if (m_pausedTime >= 0) {
+ #ifdef HAS_GSTREAMER
+         if (m_realPauseActive) {
++            LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Resume: m_realPauseActive true, attempting real resume\n");
+             bool resumed = false;
+             {
+                 std::lock_guard<std::mutex> lock(m_mediaOutputLock);
+@@ -688,6 +692,7 @@ void PlaylistEntryMedia::Resume() {
+             }
+             m_realPauseActive = false;
+             if (resumed) {
++                LogWarn(VB_MEDIAOUT, "PlaylistEntryMedia::Resume: real resume succeeded\n");
+                 m_pausedTime = -1;
+                 *m_slotStatus = m_pausedStatus;
+                 return;
